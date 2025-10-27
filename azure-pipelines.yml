@@ -1,0 +1,150 @@
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+  tags:
+    include:
+      - v*
+
+pool:
+  vmImage: 'windows-latest'
+
+variables:
+  moduleName: 'SampleModule'
+  moduleVersion: '1.0.0'
+
+stages:
+  - stage: Build
+    displayName: 'Build and Test Module'
+    jobs:
+      - job: BuildJob
+        displayName: 'Build PowerShell Module'
+        steps:
+          - task: PowerShell@2
+            displayName: 'Install Pester'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Install-Module -Name Pester -Force -SkipPublisherCheck -Scope CurrentUser
+                Install-Module -Name PSScriptAnalyzer -Force -SkipPublisherCheck -Scope CurrentUser
+
+          - task: PowerShell@2
+            displayName: 'Run PSScriptAnalyzer'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $results = Invoke-ScriptAnalyzer -Path . -Recurse -Settings PSGallery
+                if ($results) {
+                    $results | Format-Table -AutoSize
+                    Write-Host "##vso[task.complete result=Failed;]PSScriptAnalyzer found issues"
+                    exit 1
+                }
+                Write-Host "PSScriptAnalyzer: No issues found"
+
+          - task: PowerShell@2
+            displayName: 'Test Module Import'
+            inputs:
+              targetType: 'inline'
+              script: |
+                Import-Module .\$(moduleName).psd1 -Force
+                $commands = Get-Command -Module $(moduleName)
+                Write-Host "Exported commands:"
+                $commands | Format-Table -AutoSize
+                if ($commands.Count -eq 0) {
+                    Write-Host "##vso[task.complete result=Failed;]No commands exported"
+                    exit 1
+                }
+
+          - task: PowerShell@2
+            displayName: 'Run Pester Tests'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $config = New-PesterConfiguration
+                $config.Run.Path = '.'
+                $config.TestResult.Enabled = $true
+                $config.TestResult.OutputPath = 'testResults.xml'
+                $config.TestResult.OutputFormat = 'NUnitXml'
+                $config.CodeCoverage.Enabled = $true
+                $config.CodeCoverage.Path = '*.psm1'
+                $config.Output.Verbosity = 'Detailed'
+
+                Invoke-Pester -Configuration $config
+            continueOnError: true
+
+          - task: PublishTestResults@2
+            displayName: 'Publish Test Results'
+            inputs:
+              testResultsFormat: 'NUnit'
+              testResultsFiles: '**/testResults.xml'
+              failTaskOnFailedTests: true
+            condition: succeededOrFailed()
+
+          - task: PowerShell@2
+            displayName: 'Create Module Directory Structure'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $modulePath = "$(Build.ArtifactStagingDirectory)\$(moduleName)"
+                New-Item -ItemType Directory -Path $modulePath -Force
+                Copy-Item .\$(moduleName).psd1 -Destination $modulePath
+                Copy-Item .\$(moduleName).psm1 -Destination $modulePath
+
+                if (Test-Path .\README.md) {
+                    Copy-Item .\README.md -Destination $modulePath
+                }
+
+                if (Test-Path .\LICENSE) {
+                    Copy-Item .\LICENSE -Destination $modulePath
+                }
+
+                Write-Host "Module artifacts prepared at: $modulePath"
+                Get-ChildItem $modulePath -Recurse | Format-Table -AutoSize
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Module Artifact'
+            inputs:
+              PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+              ArtifactName: '$(moduleName)'
+              publishLocation: 'Container'
+
+  - stage: Publish
+    displayName: 'Publish to PowerShell Gallery'
+    dependsOn: Build
+    condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/tags/'))
+    jobs:
+      - job: PublishJob
+        displayName: 'Publish Module'
+        steps:
+          - task: DownloadBuildArtifacts@1
+            displayName: 'Download Build Artifacts'
+            inputs:
+              buildType: 'current'
+              downloadType: 'single'
+              artifactName: '$(moduleName)'
+              downloadPath: '$(System.ArtifactsDirectory)'
+
+          - task: PowerShell@2
+            displayName: 'Publish to PowerShell Gallery'
+            inputs:
+              targetType: 'inline'
+              script: |
+                $modulePath = "$(System.ArtifactsDirectory)\$(moduleName)\$(moduleName)"
+                Write-Host "Publishing module from: $modulePath"
+
+                $apiKey = "$(PSGalleryApiKey)"
+                if ([string]::IsNullOrEmpty($apiKey)) {
+                    Write-Host "##vso[task.complete result=Failed;]PSGallery API Key not found"
+                    exit 1
+                }
+
+                try {
+                    Publish-Module -Path $modulePath -NuGetApiKey $apiKey -Verbose
+                    Write-Host "Module published successfully to PowerShell Gallery"
+                } catch {
+                    Write-Host "##vso[task.complete result=Failed;]Failed to publish module: $_"
+                    exit 1
+                }
+            env:
+              PSGalleryApiKey: $(PSGalleryApiKey)

@@ -1,0 +1,27 @@
+# Build outputs
+output/
+publish/
+*.nupkg
+
+# Test results
+testResults.xml
+TestResults/
+*.coverage.xml
+
+# PowerShell module cache
+*.dll
+*.cache
+
+# IDE
+.vs/
+.vscode/
+*.suo
+*.user
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Secrets
+*.secret
+.env
